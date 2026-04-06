@@ -1,0 +1,6 @@
+ venv/
+__pycache__/
+*.pyc
+.idea/
+*.pth
+.ipynb_checkpoints/

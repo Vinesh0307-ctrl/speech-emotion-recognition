@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Speech Emotion Recognition</title>
+    <style>
+        body {
+            margin: 0;
+            font-family: 'Segoe UI', sans-serif;
+            /* Light colored water-like gradient as requested */
+            background: linear-gradient(135deg, #e0f7fa 0%, #80deea 100%);
+            color: #333;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+        }
+
+        .container {
+            text-align: center;
+            /* Light theme frosted glass effect */
+            background: rgba(255, 255, 255, 0.4);
+            padding: 40px;
+            border-radius: 20px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.5);
+            max-width: 500px;
+            width: 100%;
+        }
+
+        h1 {
+            margin-bottom: 20px;
+            color: #006064;
+        }
+
+        .emotion {
+            font-size: 40px;
+            font-weight: bold;
+            margin: 20px 0;
+            color: #00838f;
+            transition: 0.3s;
+        }
+
+        .status {
+            font-size: 18px;
+            margin-bottom: 20px;
+            color: #0097a7;
+            opacity: 0.9;
+        }
+
+        /* Audio visualizer canvas */
+        #visualizer {
+            display: block;
+            margin: 0 auto 20px auto;
+            background: transparent;
+            border-radius: 50%;
+        }
+
+        button {
+            padding: 12px 25px;
+            margin: 10px;
+            font-size: 16px;
+            border: none;
+            border-radius: 25px; /* Softer pill-shape design */
+            cursor: pointer;
+            transition: 0.3s all ease;
+            /* Sky blue color requested by user */
+            background: #87CEEB;
+            color: #00334e;
+            font-weight: 600;
+        }
+
+        button:hover {
+            transform: translateY(-2px);
+            /* Cast shadow on hover requested by user */
+            box-shadow: 0 8px 15px rgba(0, 0, 0, 0.15);
+            background: #73c0e3;
+        }
+
+        button:active {
+            transform: translateY(1px);
+            box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
+        }
+
+        button:disabled {
+            background: #cfd8dc;
+            color: #78909c;
+            cursor: not-allowed;
+            box-shadow: none;
+            transform: none;
+        }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h1>🎤 Emotion Inference</h1>
+
+    <!-- Canvas for the audio circle waveform -->
+    <canvas id="visualizer" width="200" height="200"></canvas>
+
+    <div class="status" id="status">Ready</div>
+    <div class="emotion" id="emotion">--</div>
+
+    <button id="startBtn" onclick="startRecording()">Start Recording</button>
+    <button id="stopBtn" onclick="stopRecording()" disabled>Stop Recording</button>
+</div>
+
+<script>
+    // Audio Context and Nodes
+    let audioContext, source, processor, analyser;
+    let audioChunks = [];
+    let isRecording = false;
+    let stream;
+    let animationId;
+
+    // Visualizer Canvas setup
+    const canvas = document.getElementById("visualizer");
+    const canvasCtx = canvas.getContext("2d");
+    const bufferLength = 128; // Smaller for circle rendering
+    const dataArray = new Uint8Array(bufferLength);
+
+    function initVisualizer() {
+        // Draw the static circle before recording starts
+        canvasCtx.clearRect(0, 0, canvas.width, canvas.height);
+        canvasCtx.beginPath();
+        canvasCtx.arc(canvas.width / 2, canvas.height / 2, 50, 0, 2 * Math.PI);
+        canvasCtx.strokeStyle = "rgba(0, 131, 143, 0.5)";
+        canvasCtx.lineWidth = 2;
+        canvasCtx.stroke();
+    }
+    initVisualizer();
+
+    function drawVisualizer() {
+        if (!isRecording) return;
+        animationId = requestAnimationFrame(drawVisualizer);
+        analyser.getByteFrequencyData(dataArray);
+
+        canvasCtx.clearRect(0, 0, canvas.width, canvas.height);
+        const centerX = canvas.width / 2;
+        const centerY = canvas.height / 2;
+        const radius = 50;
+
+        for (let i = 0; i < bufferLength; i++) {
+            // Calculate height of the bar pushing out from the circle
+            const barHeight = dataArray[i] / 2.5; 
+            const angle = (i * 2 * Math.PI) / bufferLength;
+
+            // Inner circle point
+            const x1 = centerX + Math.cos(angle) * radius;
+            const y1 = centerY + Math.sin(angle) * radius;
+            
+            // Outer extend point
+            const x2 = centerX + Math.cos(angle) * (radius + barHeight);
+            const y2 = centerY + Math.sin(angle) * (radius + barHeight);
+
+            canvasCtx.beginPath();
+            canvasCtx.moveTo(x1, y1);
+            canvasCtx.lineTo(x2, y2);
+            canvasCtx.strokeStyle = `rgba(0, 131, 143, ${dataArray[i]/255})`;
+            canvasCtx.lineWidth = 3;
+            canvasCtx.lineCap = "round";
+            canvasCtx.stroke();
+        }
+    }
+
+    async function startRecording() {
+        try {
+            document.getElementById("status").innerText = "Listening...";
+            document.getElementById("emotion").innerText = "--";
+            document.getElementById("startBtn").disabled = true;
+            document.getElementById("stopBtn").disabled = false;
+            
+            audioChunks = [];
+            isRecording = true;
+
+            // Get raw microphone input. MUST disable browser preprocessing! 
+            // Echo cancellation and Auto Gain heavily distort voice frequencies the ML model relies on.
+            stream = await navigator.mediaDevices.getUserMedia({ 
+                audio: {
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false
+                }
+            });
+            
+            // Force 16kHz for our PyTorch Model natively (works in most browsers on start)
+            audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+            source = audioContext.createMediaStreamSource(stream);
+
+            // Setup analyser for visualization
+            analyser = audioContext.createAnalyser();
+            analyser.fftSize = bufferLength * 2;
+            source.connect(analyser);
+
+            // Deprecated but extremely reliable for getting raw Float32 arrays without ffmpeg!
+            processor = audioContext.createScriptProcessor(4096, 1, 1);
+            source.connect(processor);
+            processor.connect(audioContext.destination);
+
+            processor.onaudioprocess = function(e) {
+                if (isRecording) {
+                    const inputData = e.inputBuffer.getChannelData(0);
+                    audioChunks.push(new Float32Array(inputData));
+                }
+            };
+
+            drawVisualizer();
+
+        } catch (err) {
+            console.error("Error accessing mic:", err);
+            document.getElementById("status").innerText = "Mic Error! Please allow permissions.";
+            document.getElementById("startBtn").disabled = false;
+            document.getElementById("stopBtn").disabled = true;
+        }
+    }
+
+    async function stopRecording() {
+        document.getElementById("status").innerText = "Processing...";
+        document.getElementById("startBtn").disabled = false;
+        document.getElementById("stopBtn").disabled = true;
+        
+        isRecording = false;
+        cancelAnimationFrame(animationId);
+        initVisualizer();
+
+        if (processor) {
+            processor.disconnect();
+            source.disconnect();
+            analyser.disconnect();
+        }
+        if (stream) {
+            stream.getTracks().forEach(track => track.stop());
+        }
+
+        // Combine all raw audio chunks
+        let totalLength = audioChunks.reduce((acc, chunk) => acc + chunk.length, 0);
+        let audioData = new Float32Array(totalLength);
+        let offset = 0;
+        for (let chunk of audioChunks) {
+            audioData.set(chunk, offset);
+            offset += chunk.length;
+        }
+
+        // CRITICAL FIX: To prevent ANY potential WAV encoding corruption or quantization noise, 
+        // we skip WAV entirely and send the exact raw 32-bit Float array exactly as your laptop mic heard it!
+        const rawBlob = new Blob([audioData.buffer], { type: 'application/octet-stream' });
+        
+        await sendAudioToBackend(rawBlob, audioContext.sampleRate);
+    }
+
+    async function sendAudioToBackend(rawBlob, sampleRate) {
+        const formData = new FormData();
+        formData.append("file", rawBlob, "recording.raw");
+        formData.append("framerate", sampleRate.toString());
+
+        try {
+            // Note: Update URL if backend is hosted elsewhere
+            const res = await fetch("http://127.0.0.1:8000/api/predict", {
+                method: "POST",
+                body: formData
+            });
+
+            if (!res.ok) {
+                throw new Error(`Server returned ${res.status}`);
+            }
+
+            const data = await res.json();
+            
+            const emotionMap = [
+                "Neutral", "Calm", "Happy", "Sad",
+                "Angry", "Fear", "Disgust", "Surprise"
+            ];
+            
+            // Assume backend returns numerical index or raw string. 
+            // If backend returns numerical index, use map. If string, use directly.
+            let resultingEmotion = data.emotion;
+            if (typeof resultingEmotion === "number") {
+                resultingEmotion = emotionMap[data.emotion];
+            }
+
+            document.getElementById("emotion").innerText = resultingEmotion || "Unknown";
+            document.getElementById("status").innerText = "Done!";
+            
+        } catch (err) {
+            console.error("Fetch error:", err);
+            document.getElementById("status").innerText = "Error contacting server.";
+            document.getElementById("emotion").innerText = "Failed";
+        }
+    }
+
+    // --- Custom WAV Encoder (Because Browsers default to compressed webm/ogg) ---
+    function floatTo16BitPCM(output, offset, input) {
+        for (let i = 0; i < input.length; i++, offset += 2) {
+            let s = Math.max(-1, Math.min(1, input[i]));
+            // Multiply by 32767 for 16-bit PCM limits
+            output.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+        }
+    }
+
+    function writeString(view, offset, string) {
+        for (let i = 0; i < string.length; i++) {
+            view.setUint8(offset + i, string.charCodeAt(i));
+        }
+    }
+
+    function encodeWAV(samples, sampleRate) {
+        const buffer = new ArrayBuffer(44 + samples.length * 2);
+        const view = new DataView(buffer);
+
+        writeString(view, 0, 'RIFF');
+        view.setUint32(4, 36 + samples.length * 2, true);
+        writeString(view, 8, 'WAVE');
+        writeString(view, 12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true); // PCM format
+        view.setUint16(22, 1, true); // Channels (Mono = 1)
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true); // Byte rate
+        view.setUint16(32, 2, true); // Block align
+        view.setUint16(34, 16, true); // Bits per sample
+        writeString(view, 36, 'data');
+        view.setUint32(40, samples.length * 2, true);
+
+        floatTo16BitPCM(view, 44, samples);
+        
+        return new Blob([view], { type: 'audio/wav' });
+    }
+</script>
+</body>
+</html>
